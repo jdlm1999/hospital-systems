@@ -1,0 +1,881 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Hospital System — VPC, ALB, ECS EC2 with containerized PostgreSQL and Redis
+
+# ─────────────────────────────────────────────────────────────────────────────
+# PARAMETERS
+# ─────────────────────────────────────────────────────────────────────────────
+Parameters:
+  ImageTag:
+    Type: String
+    Default: latest
+    Description: Docker image tag to deploy (usually the git commit SHA)
+
+  EnvironmentName:
+    Type: String
+    Default: hospital
+    Description: Prefix used for resource naming
+
+  EC2InstanceType:
+    Type: String
+    Default: t3.micro
+    Description: EC2 instance type for ECS cluster
+
+  # Auto-resolves the ECS-optimized AMI for Amazon Linux 2023 in the current region
+  EcsAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ecs/optimized-ami/amazon-linux-2023/recommended/image_id
+
+# ─────────────────────────────────────────────────────────────────────────────
+# RESOURCES
+# ─────────────────────────────────────────────────────────────────────────────
+Resources:
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # NETWORK
+  # ───────────────────────────────────────────────────────────────────────────
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Sub ${EnvironmentName}-vpc
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub ${EnvironmentName}-igw
+
+  VPCGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub ${EnvironmentName}-public-a
+
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub ${EnvironmentName}-public-b
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub ${EnvironmentName}-public-rt
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: VPCGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  SubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetA
+      RouteTableId: !Ref PublicRouteTable
+
+  SubnetBRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetB
+      RouteTableId: !Ref PublicRouteTable
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # SECURITY GROUPS
+  # ───────────────────────────────────────────────────────────────────────────
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow HTTP from internet to ALB
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub ${EnvironmentName}-alb-sg
+
+  EcsSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow traffic from ALB to ECS containers
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3000
+          ToPort: 3000
+          SourceSecurityGroupId: !Ref AlbSecurityGroup
+        - IpProtocol: tcp
+          FromPort: 3001
+          ToPort: 3001
+          SourceSecurityGroupId: !Ref AlbSecurityGroup
+        # Dynamic port range for bridge-mode ECS dynamic host port mapping
+        - IpProtocol: tcp
+          FromPort: 32768
+          ToPort: 65535
+          SourceSecurityGroupId: !Ref AlbSecurityGroup
+      Tags:
+        - Key: Name
+          Value: !Sub ${EnvironmentName}-ecs-sg
+
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # DATA — Secrets Manager
+  # ───────────────────────────────────────────────────────────────────────────
+  DbSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub ${EnvironmentName}/db/credentials
+      Description: PostgreSQL container credentials
+      GenerateSecretString:
+        SecretStringTemplate: '{"username":"hospital_user"}'
+        GenerateStringKey: password
+        ExcludeCharacters: '"@/\'
+        PasswordLength: 32
+
+  JwtSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub ${EnvironmentName}/jwt/secret
+      Description: JWT signing secret
+      GenerateSecretString:
+        PasswordLength: 64
+        ExcludeCharacters: '"@/\'
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # MESSAGING — SNS topic (hospital-core publishes events; no subscriber configured)
+  # ───────────────────────────────────────────────────────────────────────────
+  HospitalEventsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: hospital-events
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # QUEUES — SQS for appointment requests and notifications
+  # ───────────────────────────────────────────────────────────────────────────
+  # Appointment Requests Queue — hospital-core enqueues appointment requests here
+  AppointmentRequestsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub ${EnvironmentName}-appointment-requests
+      VisibilityTimeout: 300  # 5 minutes to process
+      MessageRetentionPeriod: 345600  # 4 days
+      ReceiveMessageWaitTimeSeconds: 20  # Long polling
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt AppointmentRequestsDLQ.Arn
+        maxReceiveCount: 3
+
+  AppointmentRequestsDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub ${EnvironmentName}-appointment-requests-dlq
+      MessageRetentionPeriod: 1209600  # 14 days
+
+  # Notification Queue — SNS publishes events here, Lambda consumes
+  NotificationQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub ${EnvironmentName}-notifications
+      VisibilityTimeout: 70  # Lambda timeout + buffer
+      MessageRetentionPeriod: 345600  # 4 days
+      ReceiveMessageWaitTimeSeconds: 0
+
+  NotificationQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref NotificationQueue
+      PolicyDocument:
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: sns.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt NotificationQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !Ref HospitalEventsTopic
+
+  # Subscribe notification queue to SNS topic
+  NotificationSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      Protocol: sqs
+      TopicArn: !Ref HospitalEventsTopic
+      Endpoint: !GetAtt NotificationQueue.Arn
+      RawMessageDelivery: false  # Keep SNS envelope
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # ECR — Container Image Repositories
+  # ───────────────────────────────────────────────────────────────────────────
+  # NOTE: ECR repositories must be created BEFORE deploying this stack
+  # See README "Prerrequisitos AWS" section for creation commands
+  # Repos are managed outside CloudFormation to avoid circular dependency:
+  # CloudFormation needs images → images need repos → repos created by CloudFormation
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # IAM — Shared ECS Roles
+  # ───────────────────────────────────────────────────────────────────────────
+  EcsExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${EnvironmentName}-ecs-execution-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: SecretsManagerAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource:
+                  - !Ref DbSecret
+                  - !Ref JwtSecret
+
+  EcsCoreTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${EnvironmentName}-ecs-core-task-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: SnsPublish
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sns:Publish
+                Resource: !Ref HospitalEventsTopic
+        - PolicyName: SqsAppointmentQueue
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sqs:SendMessage
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                  - sqs:ChangeMessageVisibility
+                Resource:
+                  - !GetAtt AppointmentRequestsQueue.Arn
+                  - !GetAtt AppointmentRequestsDLQ.Arn
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # LAMBDA — Notification Service
+  # ───────────────────────────────────────────────────────────────────────────
+  NotificationLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${EnvironmentName}-notification-lambda-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: SqsAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                  - sqs:ChangeMessageVisibility
+                Resource: !GetAtt NotificationQueue.Arn
+
+  NotificationLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${EnvironmentName}-notification-handler
+      RetentionInDays: 14
+
+  NotificationLambdaFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub ${EnvironmentName}-notification-handler
+      PackageType: Image
+      Code:
+        ImageUri: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/hospital-notification:${ImageTag}
+      Role: !GetAtt NotificationLambdaRole.Arn
+      MemorySize: 256
+      Timeout: 60
+      Environment:
+        Variables:
+          NODE_ENV: production
+          LOG_LEVEL: info
+      LoggingConfig:
+        LogGroup: !Ref NotificationLogGroup
+
+  NotificationEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt NotificationQueue.Arn
+      FunctionName: !Ref NotificationLambdaFunction
+      BatchSize: 10
+      Enabled: true
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # COMPUTE — ECS Cluster + EC2 Auto Scaling
+  # ───────────────────────────────────────────────────────────────────────────
+  EcsCluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Sub ${EnvironmentName}-cluster
+
+  Ec2InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${EnvironmentName}-ec2-instance-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonEC2ContainerServiceforEC2Role
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+
+  Ec2InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref Ec2InstanceRole
+
+  Ec2LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub ${EnvironmentName}-ecs-launch-template
+      LaunchTemplateData:
+        ImageId: !Ref EcsAmiId
+        InstanceType: !Ref EC2InstanceType
+        IamInstanceProfile:
+          Arn: !GetAtt Ec2InstanceProfile.Arn
+        NetworkInterfaces:
+          - DeviceIndex: 0
+            AssociatePublicIpAddress: true
+            Groups:
+              - !Ref EcsSecurityGroup
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            echo ECS_CLUSTER=${EcsCluster} >> /etc/ecs/ecs.config
+            mkdir -p /data/postgres /data/redis
+            chmod 777 /data/postgres /data/redis
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - Key: Name
+                Value: !Sub ${EnvironmentName}-ecs-instance
+
+  EcsAutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    Properties:
+      AutoScalingGroupName: !Sub ${EnvironmentName}-ecs-asg
+      MinSize: '1'
+      MaxSize: '2'
+      DesiredCapacity: '1'
+      VPCZoneIdentifier:
+        - !Ref PublicSubnetA
+        - !Ref PublicSubnetB
+      LaunchTemplate:
+        LaunchTemplateId: !Ref Ec2LaunchTemplate
+        Version: !GetAtt Ec2LaunchTemplate.LatestVersionNumber
+    UpdatePolicy:
+      AutoScalingRollingUpdate:
+        MinInstancesInService: 1
+        MaxBatchSize: 1
+
+  EcsCapacityProvider:
+    Type: AWS::ECS::CapacityProvider
+    Properties:
+      Name: !Sub ${EnvironmentName}-capacity-provider
+      AutoScalingGroupProvider:
+        AutoScalingGroupArn: !Ref EcsAutoScalingGroup
+        ManagedScaling:
+          Status: DISABLED
+        ManagedTerminationProtection: DISABLED
+
+  EcsClusterCapacityProviderAssociation:
+    Type: AWS::ECS::ClusterCapacityProviderAssociations
+    Properties:
+      Cluster: !Ref EcsCluster
+      CapacityProviders:
+        - !Ref EcsCapacityProvider
+      DefaultCapacityProviderStrategy:
+        - CapacityProvider: !Ref EcsCapacityProvider
+          Weight: 1
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # ALB — Application Load Balancer
+  # ───────────────────────────────────────────────────────────────────────────
+  ApplicationLoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub ${EnvironmentName}-alb
+      Scheme: internet-facing
+      Type: application
+      Subnets:
+        - !Ref PublicSubnetA
+        - !Ref PublicSubnetB
+      SecurityGroups:
+        - !Ref AlbSecurityGroup
+
+  AuthTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub ${EnvironmentName}-auth-tg
+      Protocol: HTTP
+      Port: 3001
+      VpcId: !Ref VPC
+      TargetType: instance
+      HealthCheckPath: /api/v1/auth/health
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 10
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+
+  CoreTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub ${EnvironmentName}-core-tg
+      Protocol: HTTP
+      Port: 3000
+      VpcId: !Ref VPC
+      TargetType: instance
+      HealthCheckPath: /api/v1/health
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 10
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+
+  HttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref ApplicationLoadBalancer
+      Protocol: HTTP
+      Port: 80
+      DefaultActions:
+        - Type: fixed-response
+          FixedResponseConfig:
+            StatusCode: '404'
+            ContentType: application/json
+            MessageBody: '{"success":false,"error":{"code":"NOT_FOUND","message":"Route not found"}}'
+
+  AuthListenerRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpListener
+      Priority: 1
+      Conditions:
+        - Field: path-pattern
+          Values:
+            - /api/v1/auth/*
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref AuthTargetGroup
+
+  CoreListenerRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpListener
+      Priority: 2
+      Conditions:
+        - Field: path-pattern
+          Values:
+            - /api/v1/*
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref CoreTargetGroup
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # ECS — Task Definition (PostgreSQL + Redis + App containers)
+  # ───────────────────────────────────────────────────────────────────────────
+  HospitalTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub ${EnvironmentName}-hospital
+      NetworkMode: bridge
+      RequiresCompatibilities:
+        - EC2
+      ExecutionRoleArn: !GetAtt EcsExecutionRole.Arn
+      TaskRoleArn: !GetAtt EcsCoreTaskRole.Arn
+      Volumes:
+        - Name: postgres-data
+          Host:
+            SourcePath: /data/postgres
+        - Name: redis-data
+          Host:
+            SourcePath: /data/redis
+      ContainerDefinitions:
+        # ── 1. PostgreSQL ──────────────────────────────────────────────────
+        - Name: postgres
+          Image: postgres:16-alpine
+          MemoryReservation: 128
+          Essential: true
+          Environment:
+            - Name: POSTGRES_USER
+              Value: hospital_user
+            - Name: POSTGRES_DB
+              Value: postgres
+          Secrets:
+            - Name: POSTGRES_PASSWORD
+              ValueFrom: !Sub '${DbSecret}:password::'
+          MountPoints:
+            - SourceVolume: postgres-data
+              ContainerPath: /var/lib/postgresql/data
+          HealthCheck:
+            Command:
+              - CMD-SHELL
+              - pg_isready -U hospital_user || exit 1
+            Interval: 10
+            Timeout: 5
+            Retries: 5
+            StartPeriod: 30
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref CoreLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: postgres
+
+        # ── 2. Redis ───────────────────────────────────────────────────────
+        - Name: redis
+          Image: redis:7-alpine
+          MemoryReservation: 64
+          Essential: true
+          Command:
+            - redis-server
+            - --maxmemory
+            - 128mb
+            - --maxmemory-policy
+            - allkeys-lru
+          MountPoints:
+            - SourceVolume: redis-data
+              ContainerPath: /data
+          HealthCheck:
+            Command:
+              - CMD-SHELL
+              - redis-cli ping || exit 1
+            Interval: 10
+            Timeout: 5
+            Retries: 5
+            StartPeriod: 10
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref CoreLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: redis
+
+        # ── 3. DB Init sidecar (creates hospital_auth, then exits) ─────────
+        - Name: db-init
+          Image: postgres:16-alpine
+          MemoryReservation: 32
+          Essential: false
+          Links:
+            - postgres
+          DependsOn:
+            - ContainerName: postgres
+              Condition: HEALTHY
+          Environment:
+            - Name: PGUSER
+              Value: hospital_user
+            - Name: PGHOST
+              Value: postgres
+            - Name: PGDATABASE
+              Value: postgres
+          Secrets:
+            - Name: PGPASSWORD
+              ValueFrom: !Sub '${DbSecret}:password::'
+          EntryPoint:
+            - /bin/sh
+            - -c
+          Command:
+            - |
+              # Create hospital_auth database
+              psql -tc "SELECT 1 FROM pg_database WHERE datname='hospital_auth'" | grep -q 1 || {
+                echo "Creating hospital_auth database..."
+                psql -c "CREATE DATABASE hospital_auth"
+                psql -c "GRANT ALL PRIVILEGES ON DATABASE hospital_auth TO hospital_user"
+                echo "hospital_auth database created successfully"
+              }
+              
+              # Create hospital_core database
+              psql -tc "SELECT 1 FROM pg_database WHERE datname='hospital_core'" | grep -q 1 || {
+                echo "Creating hospital_core database..."
+                psql -c "CREATE DATABASE hospital_core"
+                psql -c "GRANT ALL PRIVILEGES ON DATABASE hospital_core TO hospital_user"
+                echo "hospital_core database created successfully"
+              }
+              
+              echo "All databases ready"
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref CoreLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: db-init
+
+        # ── 4. auth-service ────────────────────────────────────────────────
+        - Name: auth-service
+          Image: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/hospital-auth:${ImageTag}
+          MemoryReservation: 128
+          Essential: true
+          Links:
+            - postgres
+          DependsOn:
+            - ContainerName: db-init
+              Condition: SUCCESS
+          PortMappings:
+            - ContainerPort: 3001
+              HostPort: 0
+              Protocol: tcp
+          Environment:
+            - Name: NODE_ENV
+              Value: production
+            - Name: AUTH_PORT
+              Value: '3001'
+            - Name: DB_HOST
+              Value: postgres
+            - Name: DB_PORT
+              Value: '5432'
+            - Name: DB_USER
+              Value: hospital_user
+            - Name: DB_NAME
+              Value: hospital_auth
+            - Name: PGDATABASE
+              Value: hospital_auth
+            - Name: DB_SYNCHRONIZE
+              Value: 'true'
+            - Name: JWT_EXPIRES_IN
+              Value: 24h
+          Secrets:
+            - Name: DB_PASS
+              ValueFrom: !Sub '${DbSecret}:password::'
+            - Name: JWT_SECRET
+              ValueFrom: !Ref JwtSecret
+          HealthCheck:
+            Command:
+              - CMD-SHELL
+              - wget -q -O /dev/null http://localhost:3001/api/v1/auth/health || exit 1
+            Interval: 30
+            Timeout: 10
+            Retries: 3
+            StartPeriod: 60
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref AuthLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: auth
+
+        # ── 5. hospital-core ───────────────────────────────────────────────
+        - Name: hospital-core
+          Image: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/hospital-core:${ImageTag}
+          MemoryReservation: 256
+          Essential: true
+          Links:
+            - postgres
+            - redis
+          DependsOn:
+            - ContainerName: db-init
+              Condition: SUCCESS
+          PortMappings:
+            - ContainerPort: 3000
+              HostPort: 0
+              Protocol: tcp
+          Environment:
+            - Name: NODE_ENV
+              Value: production
+            - Name: CORE_PORT
+              Value: '3000'
+            - Name: DB_HOST
+              Value: postgres
+            - Name: DB_PORT
+              Value: '5432'
+            - Name: DB_USER
+              Value: hospital_user
+            - Name: DB_NAME
+              Value: hospital_core
+            - Name: PGDATABASE
+              Value: hospital_core
+            - Name: DB_SYNCHRONIZE
+              Value: 'true'
+            - Name: REDIS_URL
+              Value: redis://redis:6379
+            - Name: EVENT_BUS_PROVIDER
+              Value: sns
+            - Name: SNS_TOPIC_ARN
+              Value: !Ref HospitalEventsTopic
+            - Name: APPOINTMENT_QUEUE_PROVIDER
+              Value: sqs
+            - Name: APPOINTMENT_QUEUE_URL
+              Value: !Ref AppointmentRequestsQueue
+            - Name: JWT_EXPIRES_IN
+              Value: 24h
+          Secrets:
+            - Name: DB_PASS
+              ValueFrom: !Sub '${DbSecret}:password::'
+            - Name: JWT_SECRET
+              ValueFrom: !Ref JwtSecret
+          HealthCheck:
+            Command:
+              - CMD-SHELL
+              - wget -q -O /dev/null http://localhost:3000/api/v1/health || exit 1
+            Interval: 30
+            Timeout: 10
+            Retries: 3
+            StartPeriod: 60
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref CoreLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: core
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # ECS — Service
+  # ───────────────────────────────────────────────────────────────────────────
+  HospitalEcsService:
+    Type: AWS::ECS::Service
+    DependsOn:
+      - AuthListenerRule
+      - CoreListenerRule
+      - EcsClusterCapacityProviderAssociation
+    Properties:
+      ServiceName: hospital-service
+      Cluster: !Ref EcsCluster
+      TaskDefinition: !Ref HospitalTaskDefinition
+      DesiredCount: 1
+      LaunchType: EC2
+      LoadBalancers:
+        - ContainerName: auth-service
+          ContainerPort: 3001
+          TargetGroupArn: !Ref AuthTargetGroup
+        - ContainerName: hospital-core
+          ContainerPort: 3000
+          TargetGroupArn: !Ref CoreTargetGroup
+      DeploymentConfiguration:
+        MaximumPercent: 200
+        MinimumHealthyPercent: 50
+      HealthCheckGracePeriodSeconds: 120
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # CLOUDWATCH LOG GROUPS
+  # ───────────────────────────────────────────────────────────────────────────
+  AuthLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /ecs/${EnvironmentName}/auth
+      RetentionInDays: 14
+
+  CoreLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /ecs/${EnvironmentName}/core
+      RetentionInDays: 14
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# OUTPUTS
+# ─────────────────────────────────────────────────────────────────────────────
+Outputs:
+  AlbDnsName:
+    Description: Public DNS of the Application Load Balancer
+    Value: !GetAtt ApplicationLoadBalancer.DNSName
+    Export:
+      Name: !Sub ${EnvironmentName}-AlbDnsName
+
+  AuthEcrUri:
+    Description: ECR URI for auth-service
+    Value: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/hospital-auth
+
+  CoreEcrUri:
+    Description: ECR URI for hospital-core
+    Value: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/hospital-core
+
+  EcsClusterName:
+    Description: ECS Cluster name
+    Value: !Ref EcsCluster
+    Export:
+      Name: !Sub ${EnvironmentName}-EcsCluster
+
+  SnsTopicArn:
+    Description: SNS Topic ARN for hospital events
+    Value: !Ref HospitalEventsTopic
+    Export:
+      Name: !Sub ${EnvironmentName}-SnsTopicArn
+
+  AppointmentQueueUrl:
+    Description: SQS Queue URL for appointment requests
+    Value: !Ref AppointmentRequestsQueue
+    Export:
+      Name: !Sub ${EnvironmentName}-AppointmentQueueUrl
+
+  NotificationQueueUrl:
+    Description: SQS Queue URL for notifications
+    Value: !Ref NotificationQueue
+    Export:
+      Name: !Sub ${EnvironmentName}-NotificationQueueUrl
+
+  NotificationLambdaArn:
+    Description: Lambda ARN for notification handler
+    Value: !GetAtt NotificationLambdaFunction.Arn
+    Export:
+      Name: !Sub ${EnvironmentName}-NotificationLambdaArn
+
+  NotificationEcrUri:
+    Description: ECR URI for notification-service Lambda
+    Value: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/hospital-notification

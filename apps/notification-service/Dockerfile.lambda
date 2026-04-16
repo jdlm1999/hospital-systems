@@ -1,0 +1,40 @@
+# Multi-stage build for AWS Lambda (Node.js 20)
+# Stage 1: Build TypeScript
+FROM node:20-alpine AS builder
+
+WORKDIR /build
+
+# Copy package files
+COPY package*.json ./
+COPY tsconfig*.json ./
+
+# Install all dependencies (including dev dependencies for TypeScript compilation)
+RUN npm ci
+
+# Copy source code
+COPY apps/notification-service ./apps/notification-service
+COPY libs ./libs
+
+# Build notification service Lambda
+RUN npx tsc apps/notification-service/src/lambda.ts \
+    --outDir dist \
+    --esModuleInterop \
+    --resolveJsonModule \
+    --moduleResolution node \
+    --target ES2020 \
+    --module commonjs \
+    --skipLibCheck
+
+# Stage 2: Production Lambda image
+FROM public.ecr.aws/lambda/nodejs:20
+
+# Copy compiled JavaScript
+COPY --from=builder /build/dist/lambda.js ${LAMBDA_TASK_ROOT}/
+COPY --from=builder /build/dist/services ${LAMBDA_TASK_ROOT}/services/
+
+# Copy package files and install production dependencies only
+COPY package*.json ${LAMBDA_TASK_ROOT}/
+RUN npm ci --omit=dev --ignore-scripts
+
+# Set the Lambda handler
+CMD [ "lambda.handler" ]
