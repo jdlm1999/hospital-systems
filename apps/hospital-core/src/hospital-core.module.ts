@@ -37,7 +37,7 @@ import { CreateAppointmentHandler } from './appointments/application/handlers/cr
 import { UpdateAppointmentStatusHandler } from './appointments/application/handlers/update-appointment-status.handler';
 import { AddMedicalOrderHandler } from './appointments/application/handlers/add-medical-order.handler';
 import { DeleteAppointmentHandler } from './appointments/application/handlers/delete-appointment.handler';
-import { GetAppointmentByIdHandler, ListAppointmentsHandler, FindAppointmentsByPatientHandler, FindAppointmentsByDateHandler, GetMedicalOrdersHandler } from './appointments/application/handlers/get-appointment.handler';
+import { GetAppointmentByIdHandler, ListAppointmentsHandler, FindAppointmentsByPatientHandler, FindAppointmentsByDateHandler, GetMedicalOrdersHandler, FindMyAppointmentsHandler } from './appointments/application/handlers/get-appointment.handler';
 import { RequestAppointmentHandler } from './appointments/application/handlers/request-appointment.handler';
 import { GetAppointmentRequestHandler } from './appointments/application/handlers/get-appointment-request.handler';
 import { ProcessAppointmentRequestHandler } from './appointments/application/handlers/process-appointment-request.handler';
@@ -72,6 +72,7 @@ const AppointmentHandlers = [
   FindAppointmentsByPatientHandler,
   FindAppointmentsByDateHandler,
   GetMedicalOrdersHandler,
+  FindMyAppointmentsHandler,
   RequestAppointmentHandler,
   GetAppointmentRequestHandler,
 ];

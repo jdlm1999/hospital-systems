@@ -8,6 +8,7 @@ export const APPOINTMENT_REPOSITORY = Symbol('IAppointmentRepository');
 export interface IAppointmentRepository {
   findById(id: string): Promise<Appointment | null>;
   findByPatientIdNumber(idNumber: string, pagination: PaginationOptions): Promise<PaginatedResult<Appointment>>;
+  findByDoctorEmail(email: string, pagination: PaginationOptions): Promise<PaginatedResult<Appointment>>;
   findByDate(date: Date, pagination: PaginationOptions): Promise<PaginatedResult<Appointment>>;
   findAll(pagination: PaginationOptions): Promise<PaginatedResult<Appointment>>;
   // Pessimistic lock — must be called inside a transaction

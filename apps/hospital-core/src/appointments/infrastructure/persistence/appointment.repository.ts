@@ -37,6 +37,21 @@ export class AppointmentRepository implements IAppointmentRepository {
     return { data: entities.map(this.toDomain), total, page, limit, totalPages: Math.ceil(total / limit) };
   }
 
+  async findByDoctorEmail(email: string, pagination: PaginationOptions): Promise<PaginatedResult<Appointment>> {
+    const { page, limit } = pagination;
+    // Avoid innerJoin + orderBy + getManyAndCount() — TypeORM bug in
+    // createOrderByCombinedWithSelectExpression loses join alias metadata.
+    // Use a subquery in WHERE instead; query is still fully parameterized.
+    const [entities, total] = await this.apptOrm
+      .createQueryBuilder('appt')
+      .where('appt.doctorId IN (SELECT id FROM doctors WHERE email = :email)', { email })
+      .skip((page - 1) * limit)
+      .take(limit)
+      .orderBy('appt.appointmentDate', 'DESC')
+      .getManyAndCount();
+    return { data: entities.map(this.toDomain), total, page, limit, totalPages: Math.ceil(total / limit) };
+  }
+
   async findByDate(date: Date, pagination: PaginationOptions): Promise<PaginatedResult<Appointment>> {
     const { page, limit } = pagination;
     const start = new Date(date); start.setHours(0, 0, 0, 0);

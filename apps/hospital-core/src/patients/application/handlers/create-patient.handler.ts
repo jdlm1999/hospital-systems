@@ -18,10 +18,14 @@ export class CreatePatientHandler implements ICommandHandler<CreatePatientComman
   ) {}
 
   async execute(command: CreatePatientCommand): Promise<Patient> {
-    // Idempotency: if patient with same ID number exists, return it
+    // Idempotency: if patient with same ID number exists, verify email matches
     const existsByIdNumber = await this.repo.existsByIdNumber(command.idNumber);
     if (existsByIdNumber) {
-      return this.repo.findByIdNumber(command.idNumber);
+      const existing = await this.repo.findByIdNumber(command.idNumber);
+      if (existing.email.toString() !== command.email.toLowerCase().trim()) {
+        throw new ConflictException(`ID number '${command.idNumber}' is already registered with a different email`);
+      }
+      return existing;
     }
 
     // Email uniqueness across different patients

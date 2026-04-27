@@ -809,7 +809,7 @@ Resources:
           TargetGroupArn: !Ref CoreTargetGroup
       DeploymentConfiguration:
         MaximumPercent: 200
-        MinimumHealthyPercent: 50
+        MinimumHealthyPercent: 0
       HealthCheckGracePeriodSeconds: 120
 
   # ───────────────────────────────────────────────────────────────────────────

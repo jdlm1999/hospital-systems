@@ -13,7 +13,7 @@ import { AddMedicalOrderCommand } from '../../application/commands/add-medical-o
 import { DeleteAppointmentCommand } from '../../application/commands/delete-appointment.command';
 import {
   GetAppointmentByIdQuery, ListAppointmentsQuery,
-  FindAppointmentsByPatientQuery, FindAppointmentsByDateQuery, GetMedicalOrdersQuery,
+  FindAppointmentsByPatientQuery, FindAppointmentsByDateQuery, GetMedicalOrdersQuery, FindMyAppointmentsQuery,
 } from '../../application/queries/get-appointment.query';
 import { GetAppointmentRequestQuery } from '../../application/queries/get-appointment-request.query';
 import { JwtAuthGuard } from '../../../shared/guards/jwt-auth.guard';
@@ -63,6 +63,19 @@ export class AppointmentsController {
   @ApiQuery({ name: 'limit', required: false, type: Number })
   findAll(@Query('page') page = 1, @Query('limit') limit = 10) {
     return this.queryBus.execute(new ListAppointmentsQuery(+page, +limit));
+  }
+
+  @Get('my')
+  @Roles(UserRole.DOCTOR)
+  @ApiOperation({ summary: 'List appointments assigned to the authenticated doctor' })
+  @ApiQuery({ name: 'page', required: false, type: Number })
+  @ApiQuery({ name: 'limit', required: false, type: Number })
+  findMyAppointments(
+    @CurrentUser() user: JwtPayload,
+    @Query('page') page = 1,
+    @Query('limit') limit = 10,
+  ) {
+    return this.queryBus.execute(new FindMyAppointmentsQuery(user.email, +page, +limit));
   }
 
   @Get('by-patient/:idNumber')

@@ -30,30 +30,10 @@ export class GetDoctorByIdNumberHandler implements IQueryHandler<GetDoctorByIdNu
 
 @QueryHandler(ListDoctorsQuery)
 export class ListDoctorsHandler implements IQueryHandler<ListDoctorsQuery> {
-  private readonly logger = new Logger(ListDoctorsHandler.name);
-
-  constructor(
-    @Inject(DOCTOR_REPOSITORY) private readonly repo: IDoctorRepository,
-    @Optional() @Inject(CACHE_SERVICE) private readonly cache?: RedisCacheService,
-  ) {}
+  constructor(@Inject(DOCTOR_REPOSITORY) private readonly repo: IDoctorRepository) {}
 
   async execute(q: ListDoctorsQuery): Promise<PaginatedResult<Doctor>> {
-    const key = `doctors:list:${q.page}:${q.limit}`;
-    try {
-      if (this.cache) {
-        const cached = await this.cache.get<PaginatedResult<Doctor>>(key);
-        if (cached) return cached;
-      }
-    } catch (err) {
-      this.logger.warn('Cache read failed, falling back to DB', err?.message);
-    }
-
-    const result = await this.repo.findAll({ page: q.page, limit: q.limit });
-
-    if (this.cache) {
-      this.cache.set(key, result, 120).catch(() => {});
-    }
-    return result;
+    return this.repo.findAll({ page: q.page, limit: q.limit });
   }
 }
 
